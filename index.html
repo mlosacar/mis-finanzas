@@ -182,7 +182,8 @@ const CONTADO = { id: 'contado', nombre: 'Contado', color: '#16a34a' };
 const RUBROS_INICIALES = [
   ['super', '🛒', 'Supermercado'], ['resto', '🍽️', 'Restaurantes'], ['transp', '🚗', 'Transporte'],
   ['hogar', '🏠', 'Hogar'], ['serv', '💡', 'Servicios'], ['salud', '💊', 'Salud'],
-  ['ocio', '🎬', 'Entretenimiento'], ['ropa', '👕', 'Ropa'], ['otros', '🎁', 'Otros'],
+  ['ocio', '🎬', 'Entretenimiento'], ['ropa', '👕', 'Ropa'], ['subs', '📺', 'Suscripciones'],
+  ['seguros', '🛡️', 'Seguros e impuestos'], ['otros', '🎁', 'Otros'],
 ].map(([id, emoji, nombre]) => ({ id, emoji, nombre, presupuesto: 0 }));
 
 function estadoInicial() {
@@ -207,6 +208,17 @@ function migrar(s) {
     if (Object.keys(base).length) s.presupuestos[mesDe(hoy())] = base;
   }
   for (const r of s.rubros) delete r.presupuesto;
+  // v2: gastos fijos y cuotas, y dos rubros nuevos para ellos.
+  if (!Array.isArray(s.recurrentes)) s.recurrentes = [];
+  if (!(s.version >= 2)) {
+    for (const id of ['subs', 'seguros']) {
+      if (s.rubros.some(r => r.id === id)) continue;
+      const base = RUBROS_INICIALES.find(r => r.id === id), i = s.rubros.findIndex(r => r.id === 'otros');
+      const nuevo = { id, emoji: base.emoji, nombre: base.nombre };
+      if (i >= 0) s.rubros.splice(i, 0, nuevo); else s.rubros.push(nuevo);
+    }
+    s.version = 2;
+  }
   return s;
 }
 migrar(S);
@@ -275,6 +287,66 @@ function origenPlan(mes) {
 const planDe = mes => { const o = origenPlan(mes); return o ? S.presupuestos[o] : {}; };
 const presRubro = (mes, id) => Number(planDe(mes)[id]) || 0;
 const presTotal = mes => r2(S.rubros.reduce((a, r) => a + presRubro(mes, r.id), 0));
+/* ============ Gastos fijos y cuotas ============ */
+// Cada uno: { id, desc, monto, rubro, medio, dia, desde:'YYYY-MM', cuotas (0 = sin fin), cuotaIni, omitidos:[], activo }
+function mesesEntre(a, b) { const [ya, ma] = a.split('-').map(Number), [yb, mb] = b.split('-').map(Number); return (yb - ya) * 12 + mb - ma; }
+const numCuota = (r, mes) => r.cuotaIni + mesesEntre(r.desde, mes);
+const fechaRec = (r, mes) => { const [y, m] = mes.split('-').map(Number); return iso(fechaDia(y, m - 1, r.dia)); };
+const descRec = (r, mes) => r.cuotas ? `${r.desc} (${numCuota(r, mes)}/${r.cuotas})` : r.desc;
+const yaGenerado = (r, mes) => S.movs.some(x => x.recId === r.id && x.periodo === mes) || (r.omitidos || []).includes(mes);
+const recDe = id => S.recurrentes.find(r => r.id === id);
+// Registra los gastos fijos cuya fecha ya llegó y todavía no están cargados.
+function generarFijos() {
+  const h = hoy(), mesH = mesDe(h); let n = 0;
+  for (const r of S.recurrentes) {
+    if (r.activo === false) continue;
+    for (let mes = r.desde; mes <= mesH; mes = sumarMes(mes, 1)) {
+      if (r.cuotas && numCuota(r, mes) > r.cuotas) break;
+      const fecha = fechaRec(r, mes);
+      if (fecha > h) break;
+      if (numCuota(r, mes) < 1 || yaGenerado(r, mes)) continue;
+      S.movs.push({ id: uid(), tipo: 'gasto', fecha, monto: r.monto, medio: r.medio, rubro: r.rubro, desc: descRec(r, mes), recId: r.id, periodo: mes, creado: Date.now() });
+      n++;
+    }
+  }
+  if (n) guardar();
+  return n;
+}
+// Próximo registro pendiente (o null si terminó).
+function proximoRec(r) {
+  let mes = r.desde > mesDe(hoy()) ? r.desde : mesDe(hoy());
+  if (r.desde < mes) { // puede haber un mes anterior sin registrar si la fecha todavía no llegó
+    const ant = sumarMes(mes, -1);
+    if (ant >= r.desde && !yaGenerado(r, ant) && !(r.cuotas && numCuota(r, ant) > r.cuotas)) mes = ant;
+  }
+  for (let i = 0; i < 36; i++, mes = sumarMes(mes, 1)) {
+    if (r.cuotas && numCuota(r, mes) > r.cuotas) return null;
+    if (yaGenerado(r, mes)) continue;
+    return { mes, fecha: fechaRec(r, mes), num: numCuota(r, mes) };
+  }
+  return null;
+}
+function infoRec(r) {
+  const p = proximoRec(r);
+  const restantes = r.cuotas ? (p ? r.cuotas - p.num + 1 : 0) : null;
+  return { p, restantes, pendiente: r.cuotas ? r2(restantes * r.monto) : 0, terminado: r.cuotas ? !p : false };
+}
+// Total de fijos de un rubro que caen en un mes.
+const fijosDe = (mes, rubroId) => r2(S.recurrentes.filter(r => r.activo !== false && r.rubro === rubroId && r.desde <= mes && (!r.cuotas || numCuota(r, mes) <= r.cuotas)).reduce((a, r) => a + r.monto, 0));
+function filaRec(r) {
+  const md = medio(r.medio), { p, restantes, terminado } = infoRec(r);
+  let det = `día ${r.dia}`;
+  if (r.activo === false) det = 'Pausado';
+  else if (terminado) det = 'Terminado ✓';
+  else if (r.cuotas) det = `cuota ${p.num} de ${r.cuotas} el ${fechaCorta(p.fecha)} · quedan ${restantes}`;
+  else if (p) det = `próximo ${fechaCorta(p.fecha)}`;
+  return `<button class="rowlink" data-rec="${r.id}"${r.activo === false || terminado ? ' style="opacity:.55"' : ''}>
+    <div class="ico">${rubro(r.rubro).emoji}</div>
+    <div class="grow"><div style="font-weight:500">${esc(r.desc)} ${r.cuotas ? '<span class="small muted">en cuotas</span>' : ''}</div>
+      <div class="small muted"><span class="pill" style="background:${md.color}">${esc(md.nombre)}</span> ${det}</div></div>
+    <b class="small">${money(r.monto)}<span class="muted" style="font-weight:400">/mes</span></b></button>`;
+}
+
 function fijarPres(mes, id, monto) {
   if (!S.presupuestos[mes]) S.presupuestos[mes] = { ...planDe(mes) };
   S.presupuestos[mes][id] = monto;
@@ -379,7 +451,7 @@ function filaMov(m) {
   if (m.tipo === 'gasto') {
     const r = rubro(m.rubro), md = medio(m.medio);
     ico = r.emoji; t = m.desc || r.nombre;
-    s = `${esc(m.desc ? r.nombre : '')}${m.desc ? ' · ' : ''}<span class="pill" style="background:${md.color}">${esc(md.nombre)}</span>`;
+    s = `${m.recId ? '🔁 ' : ''}${esc(m.desc ? r.nombre : '')}${m.desc ? ' · ' : ''}<span class="pill" style="background:${md.color}">${esc(md.nombre)}</span>`;
   } else if (m.tipo === 'ingreso') { ico = '💵'; t = m.desc || 'Ingreso'; s = 'Ingreso al banco'; cls = 'in'; signo = '+'; }
   else if (m.tipo === 'pago') { const tj = medio(m.tarjeta); ico = '💳'; t = 'Pago ' + tj.nombre; s = 'Sale del banco'; }
   else { ico = '⚖️'; t = 'Ajuste de saldo'; s = 'Corrección del banco'; cls = m.monto >= 0 ? 'in' : ''; signo = m.monto >= 0 ? '+' : '−'; }
@@ -476,7 +548,19 @@ V.tarjetas = () => {
       <div class="kv"><span>Próximo cierre / vence</span><span>${fechaCorta(c.proxCierre)} / ${fechaCorta(c.proxVenc)}</span></div>
       <button class="btn" style="margin-top:10px" data-pagar="${t.id}">Registrar pago</button>
     </div>
-    ${ult.length ? `<div class="card list" style="padding:4px 16px;margin-top:-4px">${ult.map(filaMov).join('')}</div>` : ''}
+    ${(() => {
+      const recs = S.recurrentes.filter(r => r.medio === t.id);
+      const activos = recs.filter(r => r.activo !== false && !infoRec(r).terminado);
+      const fijos = r2(activos.filter(r => !r.cuotas).reduce((a, r) => a + r.monto, 0));
+      const cuotasMes = r2(activos.filter(r => r.cuotas).reduce((a, r) => a + r.monto, 0));
+      const pend = r2(activos.filter(r => r.cuotas).reduce((a, r) => a + infoRec(r).pendiente, 0));
+      return `<div class="card">
+        <div style="font-weight:600;margin-bottom:2px">Cargos fijos y cuotas</div>
+        ${recs.length ? `<div class="small muted">Cada mes: ${money(fijos)} fijos + ${money(cuotasMes)} en cuotas${pend ? ` · cuotas por pagar: <b style="color:var(--text)">${money(pend)}</b>` : ''}</div>` : '<div class="small muted">Seguro de la tarjeta, impuestos, suscripciones o compras en cuotas que se cargan solas cada mes.</div>'}
+        ${recs.map(filaRec).join('')}
+        <button class="btn sm sec" style="margin-top:8px" data-nuevorec="${t.id}">+ Agregar cargo o cuota</button></div>`;
+    })()}
+    ${ult.length ? `<div class="flbl" style="margin-top:4px">Últimos movimientos</div><div class="card list" style="padding:4px 16px">${ult.map(filaMov).join('')}</div>` : ''}
     <div style="height:10px"></div>`;
   }).join('');
 };
@@ -541,7 +625,7 @@ function vistaPlan() {
     <div class="flex" style="padding:8px 0;border-top:1px solid var(--line)">
       <div style="font-size:20px;width:28px">${r.emoji}</div>
       <div class="grow"><div style="font-weight:500">${esc(r.nombre)}</div>
-        <div class="small muted">${nombreMes(mesAnt, true)}: gastaste ${money(gAnt.por[r.id] || 0)}</div></div>
+        <div class="small muted">${nombreMes(mesAnt, true)}: gastaste ${money(gAnt.por[r.id] || 0)}${fijosDe(mes, r.id) ? ` · <span style="color:var(--text)">🔁 fijos ${money(fijosDe(mes, r.id))}</span>` : ''}</div></div>
       <div class="planin"><span>$</span><input class="planIn" data-r="${r.id}" inputmode="decimal" placeholder="0" value="${plan[r.id] ? plan[r.id] : ''}"></div>
     </div>`).join('')}
     <div class="kv" style="border-top:2px solid var(--line);margin-top:4px;padding-top:12px"><b>Total del mes</b><b id="planTot">${money(S.rubros.reduce((a, r) => a + (Number(plan[r.id]) || 0), 0))}</b></div>
@@ -715,6 +799,12 @@ V.ajustes = () => `
       <span class="small muted">${presRubro(mesDe(hoy()), r.id) ? money(presRubro(mesDe(hoy()), r.id)) + '/mes' : ''}</span><span class="chev">›</span></button>`).join('')}
     <button class="rowlink" data-nuevorubro><span class="grow" style="color:var(--brand)">+ Agregar rubro</span></button>
   </div>
+  <h2>Gastos fijos y cuotas</h2>
+  <div class="card">
+    ${S.recurrentes.length ? '' : '<div class="small muted" style="margin-bottom:4px">Suscripciones, seguros, impuestos o compras en cuotas: se registran solos cada mes.</div>'}
+    ${S.recurrentes.slice().sort((a, b) => (a.activo === false) - (b.activo === false) || a.dia - b.dia).map(filaRec).join('')}
+    <button class="rowlink" data-nuevorec=""><span class="grow" style="color:var(--brand)">+ Agregar gasto fijo o cuotas</span></button>
+  </div>
   <h2>Copia de seguridad</h2>
   <div class="card">
     <div class="small muted" style="margin-bottom:10px">Tus datos se guardan sólo en este teléfono. Exportá una copia cada tanto (por ejemplo a Archivos o iCloud Drive) por si cambiás de teléfono o borrás la app.</div>
@@ -732,7 +822,12 @@ function render() {
 }
 
 /* ============ Hoja modal ============ */
-function abrir(html) { const sh = $('#sheet'); sh.innerHTML = html; sh.scrollTop = 0; sh.classList.add('on'); $('#back').classList.add('on'); }
+// Con `mantener`, si la hoja ya estaba abierta, conserva la posición (al repintar por un cambio de opción).
+let mantener = false;
+function abrir(html) {
+  const sh = $('#sheet'), y = sh.scrollTop, seguir = mantener && sh.classList.contains('on');
+  mantener = false; sh.innerHTML = html; sh.scrollTop = seguir ? y : 0; sh.classList.add('on'); $('#back').classList.add('on');
+}
 function cerrar() { $('#sheet').classList.remove('on'); $('#back').classList.remove('on'); }
 $('#back').onclick = cerrar;
 const cab = (titulo, conGuardar = true) => `<div class="sh"><button class="link" data-cerrar>Cancelar</button><h3>${titulo}</h3>${conGuardar ? '<button class="link r" data-guardar>Guardar</button>' : '<span style="min-width:70px"></span>'}</div>`;
@@ -751,11 +846,15 @@ function leerMov() {
   const d = borrador;
   d.monto = valor('#mMonto') ?? d.monto; d.desc = valor('#mDesc') ?? d.desc; d.fecha = valor('#mFecha') || d.fecha;
   d.rubro = marcado('rubro') ?? d.rubro; d.medio = marcado('medio') ?? d.medio; d.tarjeta = marcado('tarjeta') ?? d.tarjeta;
+  d.rep = marcado('rep') ?? d.rep; d.nCuotas = valor('#mCuotas') ?? d.nCuotas; d.cuotaN = valor('#mCuotaN') ?? d.cuotaN;
 }
 function pintarMov() {
   const d = borrador;
   alEliminar = () => {
     if (!confirm('¿Eliminar este movimiento?')) return;
+    // Si era un gasto fijo, recordamos que este mes se borró para no volver a registrarlo.
+    const rec = d.recId && recDe(d.recId);
+    if (rec && d.periodo) (rec.omitidos = rec.omitidos || []).push(d.periodo);
     S.movs = S.movs.filter(m => m.id !== d.id); guardar(); cerrar(); render(); toast('Eliminado');
   };
   if (d.tipo === 'ajuste') {
@@ -773,7 +872,18 @@ function pintarMov() {
   if (d.tipo === 'gasto') {
     html += `<div class="flbl">Cómo pagaste</div><div class="seg">${medios().map(m => radio('medio', m.id, esc(m.nombre), d.medio)).join('')}</div>
       <div class="flbl">Rubro</div><div class="grid">${S.rubros.map(r => `<label><input type="radio" name="rubro" value="${r.id}" ${d.rubro === r.id ? 'checked' : ''}><span>${r.emoji}</span>${esc(r.nombre)}</label>`).join('')}</div>
-      <div class="field"><label>Descripción (opcional)</label><input id="mDesc" value="${esc(d.desc)}" placeholder="Ej: Disco, nafta, farmacia…"></div>`;
+      <div class="field"><label>Descripción${d.rep && d.rep !== 'una' ? '' : ' (opcional)'}</label><input id="mDesc" value="${esc(d.desc)}" placeholder="${d.rep === 'cuotas' ? 'Ej: Heladera' : d.rep === 'mes' ? 'Ej: Netflix, seguro del auto' : 'Ej: Disco, nafta, farmacia…'}"></div>`;
+    const rec = d.recId && recDe(d.recId);
+    if (d.editando && rec) {
+      html += `<div class="card small">🔁 Este gasto se registra solo${rec.cuotas ? ` (en ${rec.cuotas} cuotas)` : ' todos los meses'}. Si cambiás algo acá, se cambia sólo este mes.
+        <button class="btn sm sec" style="margin-top:8px" data-rec="${rec.id}">Cambiar los próximos meses</button></div>`;
+    } else if (!d.editando) {
+      html += `<div class="flbl">¿Se repite?</div><div class="seg" id="segRep">${radio('rep', 'una', 'Una vez', d.rep || 'una')}${radio('rep', 'mes', 'Todos los meses', d.rep)}${radio('rep', 'cuotas', 'En cuotas', d.rep)}</div>`;
+      if (d.rep === 'mes') html += `<div class="hint">Se va a registrar solo cada mes, el mismo día. Lo podés pausar o cambiar en Ajustes → Gastos fijos.</div>`;
+      if (d.rep === 'cuotas') html += `<div class="flex"><div class="field grow"><label>Total de cuotas</label><input id="mCuotas" type="number" inputmode="numeric" min="1" value="${esc(d.nCuotas || '')}" placeholder="Ej: 12"></div>
+        <div class="field grow"><label>Esta es la cuota nº</label><input id="mCuotaN" type="number" inputmode="numeric" min="1" value="${esc(d.cuotaN || '1')}"></div></div>
+        <div class="hint">El monto de arriba es el valor de <b>cada cuota</b>. Las que siguen se cargan solas en la tarjeta cada mes.</div>`;
+    }
   } else if (d.tipo === 'ingreso') {
     html += `<div class="field"><label>Descripción</label><input id="mDesc" value="${esc(d.desc)}" placeholder="Ej: Sueldo"></div>`;
   } else {
@@ -785,8 +895,9 @@ function pintarMov() {
   if (d.editando) html += `<button class="btn danger" data-eliminar>Eliminar movimiento</button>`;
   abrir(html);
   if (!d.editando && !d.monto) setTimeout(() => $('#mMonto')?.focus(), 280);
-  $('#segTipo').onchange = e => { leerMov(); d.tipo = e.target.value; if (d.tipo === 'pago') d.monto = ''; pintarMov(); };
-  const st = $('#segTarjeta'); if (st) st.onchange = e => { leerMov(); d.tarjeta = e.target.value; d.monto = ''; pintarMov(); };
+  $('#segTipo').onchange = e => { mantener = true; leerMov(); d.tipo = e.target.value; if (d.tipo === 'pago') d.monto = ''; pintarMov(); };
+  const st = $('#segTarjeta'); if (st) st.onchange = e => { mantener = true; leerMov(); d.tarjeta = e.target.value; d.monto = ''; pintarMov(); };
+  const sr = $('#segRep'); if (sr) sr.onchange = () => { mantener = true; leerMov(); pintarMov(); };
   alGuardar = () => {
     leerMov();
     const n = parseMonto(d.monto);
@@ -796,12 +907,109 @@ function pintarMov() {
     if (d.tipo === 'gasto') Object.assign(m, { medio: d.medio || 'contado', rubro: d.rubro, desc: (d.desc || '').trim() });
     if (d.tipo === 'ingreso') m.desc = (d.desc || '').trim();
     if (d.tipo === 'pago') { if (!d.tarjeta) { toast('Elegí la tarjeta'); return; } m.tarjeta = d.tarjeta; }
+    if (d.recId && m.tipo === 'gasto') Object.assign(m, { recId: d.recId, periodo: d.periodo });
+    let nuevoRec = null;
+    if (m.tipo === 'gasto' && !d.editando && (d.rep === 'mes' || d.rep === 'cuotas')) {
+      let cuotas = 0, k = 1;
+      if (d.rep === 'cuotas') {
+        cuotas = parseInt(d.nCuotas, 10); k = parseInt(d.cuotaN, 10) || 1;
+        if (m.medio === 'contado') { toast('Las cuotas son con tarjeta: elegí Visa o Amex'); return; }
+        if (!(cuotas >= 1)) { toast('Poné el total de cuotas'); return; }
+        if (k < 1 || k > cuotas) { toast(`La cuota tiene que estar entre 1 y ${cuotas}`); return; }
+      }
+      nuevoRec = { id: uid(), desc: m.desc || rubro(m.rubro).nombre, monto: n, rubro: m.rubro, medio: m.medio, dia: Number(m.fecha.slice(8)),
+        desde: mesDe(m.fecha), cuotas, cuotaIni: k, omitidos: [], activo: true };
+      Object.assign(m, { recId: nuevoRec.id, periodo: nuevoRec.desde, desc: descRec(nuevoRec, nuevoRec.desde) });
+    }
     const i = S.movs.findIndex(x => x.id === m.id);
     const antes = m.tipo === 'gasto' ? (gastadoMes(mesDe(m.fecha)).por[m.rubro] || 0) - (i >= 0 && S.movs[i].tipo === 'gasto' && S.movs[i].rubro === m.rubro && mesDe(S.movs[i].fecha) === mesDe(m.fecha) ? S.movs[i].monto : 0) : 0;
     if (i >= 0) S.movs[i] = m; else S.movs.push(m);
+    if (nuevoRec) { S.recurrentes.push(nuevoRec); generarFijos(); }
     guardar(); cerrar(); render();
     const aviso = m.tipo === 'gasto' ? avisoGasto(m, antes) : '';
-    toast(aviso || (d.editando ? 'Cambios guardados' : 'Guardado ✓'), aviso ? 4500 : 0);
+    toast(aviso || (nuevoRec ? (nuevoRec.cuotas ? `🔁 Listo: se cargan solas hasta la cuota ${nuevoRec.cuotas}` : '🔁 Listo: se va a registrar solo cada mes') : d.editando ? 'Cambios guardados' : 'Guardado ✓'), aviso || nuevoRec ? 4000 : 0);
+  };
+}
+
+/* --- Gasto fijo / cuotas --- */
+let rb = null;
+function abrirRec(id, preset) {
+  const r = recDe(id), mesH = mesDe(hoy());
+  rb = r ? { id: r.id, nuevo: false, desc: r.desc, monto: String(r.monto), rubro: r.rubro, medio: r.medio, dia: String(r.dia), tipo: r.cuotas ? 'cuotas' : 'fijo',
+      cuotas: String(r.cuotas || ''), cuotaAct: String(numCuota(r, r.desde > mesH ? r.desde : mesH)), activo: r.activo !== false }
+    : { id: uid(), nuevo: true, desc: '', monto: '', rubro: S.rubros[0]?.id, medio: 'contado', dia: String(Number(hoy().slice(8))), tipo: 'fijo', cuotas: '', cuotaAct: '1', inicio: 'este', activo: true, ...preset };
+  pintarRec();
+}
+function leerRec() {
+  const d = rb;
+  d.monto = valor('#rMonto') ?? d.monto; d.desc = valor('#rDesc') ?? d.desc; d.dia = valor('#rDia') ?? d.dia;
+  d.cuotas = valor('#rCuotas') ?? d.cuotas; d.cuotaAct = valor('#rCuotaAct') ?? d.cuotaAct;
+  d.tipo = marcado('rt') ?? d.tipo; d.medio = marcado('rmedio') ?? d.medio; d.rubro = marcado('rrubro') ?? d.rubro;
+  d.inicio = marcado('rini') ?? d.inicio; const ac = marcado('ract'); if (ac) d.activo = ac === 'si';
+}
+function pintarRec() {
+  const d = rb, r = recDe(d.id), mesH = mesDe(hoy());
+  const mesRef = d.nuevo ? (d.inicio === 'prox' ? sumarMes(mesH, 1) : mesH) : (r.desde > mesH ? r.desde : mesH);
+  const radio = (name, v, label, cur) => `<label><input type="radio" name="${name}" value="${v}" ${cur === v ? 'checked' : ''}>${label}</label>`;
+  let html = cab(d.nuevo ? (d.tipo === 'cuotas' ? 'Nueva compra en cuotas' : 'Nuevo gasto fijo') : (d.tipo === 'cuotas' ? 'Compra en cuotas' : 'Gasto fijo')) + `
+    <div class="seg" id="segRT">${radio('rt', 'fijo', 'Todos los meses', d.tipo)}${radio('rt', 'cuotas', 'En cuotas', d.tipo)}</div>
+    <div class="amount"><span>$</span><input id="rMonto" inputmode="decimal" placeholder="0.00" value="${esc(d.monto)}" autocomplete="off"></div>
+    ${d.tipo === 'cuotas' ? '<div class="hint" style="text-align:center;margin-top:-12px">Valor de cada cuota</div>' : ''}
+    <div class="field"><label>Descripción</label><input id="rDesc" value="${esc(d.desc)}" placeholder="${d.tipo === 'cuotas' ? 'Ej: Heladera, pasajes' : 'Ej: Netflix, seguro del auto, seguro de la tarjeta'}"></div>
+    <div class="flbl">Se paga con</div><div class="seg" id="segRM">${medios().filter(m => d.tipo !== 'cuotas' || m.id !== 'contado').map(m => radio('rmedio', m.id, esc(m.nombre), d.medio)).join('')}</div>
+    <div class="flbl">Rubro</div><div class="grid">${S.rubros.map(x => `<label><input type="radio" name="rrubro" value="${x.id}" ${d.rubro === x.id ? 'checked' : ''}><span>${x.emoji}</span>${esc(x.nombre)}</label>`).join('')}</div>
+    <div class="flex"><div class="field grow"><label>Día del mes</label><input id="rDia" type="number" inputmode="numeric" min="1" max="31" value="${esc(d.dia)}"></div>
+      ${d.tipo === 'cuotas' ? `<div class="field grow"><label>Total cuotas</label><input id="rCuotas" type="number" inputmode="numeric" min="1" value="${esc(d.cuotas)}" placeholder="Ej: 12"></div>
+      <div class="field grow"><label>Cuota de ${nombreMes(mesRef, true).replace('.', '')}</label><input id="rCuotaAct" type="number" inputmode="numeric" min="1" value="${esc(d.cuotaAct)}"></div>` : ''}</div>
+    <div class="hint">${d.tipo === 'cuotas' ? `Si la compra ya venía corriendo, poné qué número de cuota se cobra en ${nombreMes(mesRef, true).replace('.', '')}. ` : ''}Para cargos de la tarjeta (seguro, impuestos) usá el día de cierre del resumen.</div>`;
+  if (d.nuevo) {
+    html += `<div class="flbl">Empezar a registrarlo</div><div class="seg" id="segRI">${radio('rini', 'este', 'Este mes', d.inicio)}${radio('rini', 'prox', 'El mes que viene', d.inicio)}</div>
+      <div class="hint">Si el de este mes ya lo cargaste a mano, elegí "El mes que viene" para que no quede duplicado.</div>`;
+  } else {
+    const { p, restantes, pendiente, terminado } = infoRec(r);
+    html += `<div class="card small">
+      ${terminado ? '✓ Ya se registraron todas las cuotas.' : p ? `Próximo registro: <b>${fechaCorta(p.fecha)}</b>${r.cuotas ? ` (cuota ${p.num} de ${r.cuotas})` : ''}` : ''}
+      ${r.cuotas && !terminado ? `<br>Quedan ${restantes} cuotas por ${money(pendiente)}` : ''}
+      <br><span class="muted">Ya registrados: ${S.movs.filter(m => m.recId === r.id).length}. Los cambios valen para los próximos meses.</span></div>
+      <div class="flbl">Estado</div><div class="seg">${radio('ract', 'si', 'Activo', d.activo ? 'si' : 'no')}${radio('ract', 'no', 'Pausado', d.activo ? 'si' : 'no')}</div>
+      <button class="btn danger" data-eliminar>Dejar de registrarlo</button>
+      <div class="hint" style="text-align:center">Los gastos que ya se registraron no se borran.</div>`;
+  }
+  abrir(html);
+  const repintar = () => { mantener = true; leerRec(); pintarRec(); };
+  $('#segRT').onchange = () => { mantener = true; leerRec(); if (rb.tipo === 'cuotas' && rb.medio === 'contado') rb.medio = S.tarjetas[0]?.id; pintarRec(); };
+  const ri = $('#segRI'); if (ri) ri.onchange = repintar;
+  alGuardar = () => {
+    leerRec();
+    const n = parseMonto(d.monto), diaN = dia(d.dia, 0);
+    if (!(n > 0)) { toast('Poné un monto mayor a 0'); return; }
+    if (!diaN) { toast('El día tiene que estar entre 1 y 31'); return; }
+    let cuotas = 0, k = 1;
+    if (d.tipo === 'cuotas') {
+      cuotas = parseInt(d.cuotas, 10); k = parseInt(d.cuotaAct, 10);
+      if (!S.tarjetas.length || d.medio === 'contado') { toast('Las cuotas son con tarjeta'); return; }
+      if (!(cuotas >= 1)) { toast('Poné el total de cuotas'); return; }
+      if (!(k >= 1 && k <= cuotas)) { toast(`La cuota tiene que estar entre 1 y ${cuotas}`); return; }
+    }
+    const datos = { desc: d.desc.trim() || rubro(d.rubro).nombre, monto: n, rubro: d.rubro, medio: d.medio, dia: diaN, cuotas, activo: d.activo };
+    if (d.nuevo) {
+      S.recurrentes.push({ id: d.id, ...datos, desde: mesRef, cuotaIni: cuotas ? k : 1, omitidos: [] });
+    } else {
+      // Al reactivar, los meses que pasaron en pausa no se cargan.
+      if (r.activo === false && datos.activo) {
+        for (let mes = r.desde; mes <= mesH; mes = sumarMes(mes, 1))
+          if (fechaRec(r, mes) <= hoy() && !yaGenerado(r, mes)) (r.omitidos = r.omitidos || []).push(mes);
+      }
+      // La cuota indicada corresponde a mesRef; se recalcula desde qué número arrancó.
+      Object.assign(r, datos, { cuotaIni: cuotas ? k - mesesEntre(r.desde, mesRef) : 1 });
+    }
+    const nGen = generarFijos();
+    guardar(); cerrar(); render();
+    toast(nGen ? `Guardado ✓ · se registró ${nGen === 1 ? '1 gasto' : nGen + ' gastos'} de este mes` : 'Guardado ✓', nGen ? 3500 : 0);
+  };
+  alEliminar = () => {
+    if (!confirm('¿Dejar de registrar este gasto? Los que ya se cargaron quedan como están.')) return;
+    S.recurrentes = S.recurrentes.filter(x => x.id !== d.id); guardar(); cerrar(); render(); toast('Listo, no se registra más');
   };
 }
 
@@ -858,6 +1066,7 @@ function abrirTarjeta(id) {
     const n = S.movs.filter(m => m.medio === id || m.tarjeta === id).length;
     if (!confirm(n ? `Esta tarjeta tiene ${n} movimientos. Se borrarán también. ¿Seguro?` : '¿Eliminar esta tarjeta?')) return;
     S.movs = S.movs.filter(m => m.medio !== id && m.tarjeta !== id);
+    S.recurrentes = S.recurrentes.filter(r => r.medio !== id);
     S.tarjetas = S.tarjetas.filter(x => x.id !== id);
     guardar(); cerrar(); render(); toast('Tarjeta eliminada');
   };
@@ -926,6 +1135,8 @@ document.addEventListener('click', e => {
   if (ds.detalle) return abrirDetalle(ds.detalle);
   if (ds.detmes) { const [id, mes] = ds.detmes.split('|'); return abrirDetalle(id, mes); }
   if (ds.editrubro) return abrirRubro(ds.editrubro);
+  if (ds.rec) return abrirRec(ds.rec);
+  if ('nuevorec' in ds) return abrirRec(null, ds.nuevorec ? { medio: ds.nuevorec, rubro: S.rubros.some(r => r.id === 'seguros') ? 'seguros' : S.rubros[0]?.id, dia: String(tarjeta(ds.nuevorec)?.cierre || Number(hoy().slice(8))) } : {});
   if ('guardarplan' in ds) return guardarPlan();
   if ('copiargasto' in ds) {
     const g = gastadoMes(sumarMes(ui.mesPlan, -1));
@@ -960,8 +1171,14 @@ $('#fab').onclick = () => abrirMov(null, ui.tab === 'tarjetas' ? 'pago' : 'gasto
 $('#main').addEventListener('input', e => { if (e.target.classList.contains('planIn')) sumarPlan(); });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && $('#sheet').classList.contains('on') && e.target.tagName === 'INPUT') { e.preventDefault(); alGuardar && alGuardar(); } });
 
+// Registrar gastos fijos al abrir la app y cada vez que vuelve a primer plano.
+function chequearFijos() {
+  const n = generarFijos();
+  if (n) { render(); toast(`🔁 Se registr${n === 1 ? 'ó 1 gasto fijo' : `aron ${n} gastos fijos`}`, 3000); }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.iniciado) chequearFijos(); });
 render();
-if (!S.iniciado) bienvenida();
+if (!S.iniciado) bienvenida(); else chequearFijos();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
 </body>
